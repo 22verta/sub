@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>일본어 실시간 자막</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="일본어자막">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#000000">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: #000; color: #fff;
+    font-family: -apple-system, "Apple SD Gothic Neo", "Hiragino Sans", sans-serif;
+    display: flex; flex-direction: column;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  header { display: flex; gap: 6px; align-items: center; padding: 10px 10px 6px; }
+  #btn { flex: 1; font-size: 18px; font-weight: 700; padding: 14px 8px; border: 0; border-radius: 14px; background: #2f7cf6; color: #fff; }
+  #btn.on { background: #e5484d; }
+  .sm { min-width: 46px; padding: 14px 8px; border: 0; border-radius: 14px; background: #222; color: #fff; font-size: 15px; }
+  .sm.active { background: #3a3a3a; outline: 2px solid #2f7cf6; }
+  #status { padding: 0 14px 6px; font-size: 12px; color: #9aa; min-height: 18px; }
+  #log { flex: 1; overflow-y: auto; padding: 8px 14px 20px; display: flex; flex-direction: column; gap: 14px; -webkit-overflow-scrolling: touch; }
+  .item .ko { font-size: var(--fs, 24px); line-height: 1.35; font-weight: 600; word-break: keep-all; }
+  .item .ja { font-size: calc(var(--fs, 24px) * 0.55); color: #8b95a1; margin-top: 3px; }
+  body.hideja .item .ja { display: none; }
+  .item.live .ko { color: #ffd166; }
+  #hint { color: #8b95a1; font-size: 14px; line-height: 1.6; }
+</style>
+</head>
+<body>
+<header>
+  <button id="btn">▶ 듣기 시작</button>
+  <button class="sm" id="minus">A-</button>
+  <button class="sm" id="plus">A+</button>
+  <button class="sm" id="ja">원문</button>
+  <button class="sm" id="clear">지움</button>
+</header>
+<div id="status"></div>
+<div id="log">
+  <div id="hint">
+    1) 영상 소리는 스피커로 내 주세요. 이어폰은 안 됩니다.<br>
+    2) '듣기 시작'을 누르고 마이크를 허용하세요.<br>
+    3) 일본어가 들리면 한국어 자막이 나옵니다. 노란 글씨는 아직 듣는 중인 문장입니다.<br>
+    사파리로 열어야 합니다.
+  </div>
+</div>
+
+<script>
+(function () {
+  var VERSION = 'v2';
+  var Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  var btn = document.getElementById('btn');
+  var statusEl = document.getElementById('status');
+  var log = document.getElementById('log');
+  var hint = document.getElementById('hint');
+
+  function setStatus(t) { statusEl.textContent = t + '  (' + VERSION + ')'; }
+
+  if (!Rec) { setStatus('음성 인식을 지원하지 않는 브라우저입니다. 사파리로 열어 주세요.'); btn.disabled = true; return; }
+
+  // 글자 크기 / 원문 / 지움
+  var fs = 24;
+  function applySize() { document.documentElement.style.setProperty('--fs', fs + 'px'); }
+  document.getElementById('plus').onclick = function () { fs = Math.min(52, fs + 3); applySize(); };
+  document.getElementById('minus').onclick = function () { fs = Math.max(14, fs - 3); applySize(); };
+  applySize();
+  var jaBtn = document.getElementById('ja');
+  jaBtn.classList.add('active');
+  jaBtn.onclick = function () { document.body.classList.toggle('hideja'); jaBtn.classList.toggle('active'); };
+  document.getElementById('clear').onclick = function () { log.innerHTML = ''; items = {}; };
+
+  // 스크롤: 맨 아래를 보고 있을 때만 자동으로 따라감
+  var atBottom = true;
+  log.addEventListener('scroll', function () {
+    atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 120;
+  });
+  function stick() { if (atBottom) log.scrollTop = log.scrollHeight; }
+
+  // 번역: 구글(비공식) → 실패하면 MyMemory
+  var cache = {};
+  function fetchJson(url, ms) {
+    var c = new AbortController();
+    var t = setTimeout(function () { c.abort(); }, ms);
+    return fetch(url, { signal: c.signal }).then(function (r) {
+      clearTimeout(t);
+      if (!r.ok) throw new Error('http');
+      return r.json();
+    }, function (e) { clearTimeout(t); throw e; });
+  }
+  function tGoogle(text) {
+    var url = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=ja&tl=ko&dt=t&q=' + encodeURIComponent(text);
+    return fetchJson(url, 5000).then(function (j) {
+      var out = '';
+      if (j && j[0]) for (var i = 0; i < j[0].length; i++) { if (j[0][i] && j[0][i][0]) out += j[0][i][0]; }
+      if (!out) throw new Error('empty');
+      return out;
+    });
+  }
+  function tMyMemory(text) {
+    var url = 'https://api.mymemory.translated.net/get?q=' + encodeURIComponent(text) + '&langpair=ja|ko';
+    return fetchJson(url, 6000).then(function (j) {
+      var t = j && j.responseData && j.responseData.translatedText;
+      if (!t) throw new Error('empty');
+      return t;
+    });
+  }
+  function translate(text) {
+    if (cache[text]) return Promise.resolve(cache[text]);
+    return tGoogle(text).catch(function () { return tMyMemory(text); }).then(function (k) { cache[text] = k; return k; });
+  }
+
+  // 문장 항목
+  var items = {};
+  function makeItem() {
+    if (hint) { hint.remove(); hint = null; }
+    var d = document.createElement('div'); d.className = 'item live';
+    var ko = document.createElement('div'); ko.className = 'ko';
+    var ja = document.createElement('div'); ja.className = 'ja';
+    d.appendChild(ko); d.appendChild(ja);
+    log.appendChild(d);
+    while (log.children.length > 60) log.removeChild(log.firstChild);
+    return { el: d, ko: ko, ja: ja, text: '', sent: '', last: 0, timer: null, seq: 0 };
+  }
+  function fire(it) {
+    if (!it.text || it.text === it.sent) return;
+    it.sent = it.text; it.last = Date.now();
+    var my = ++it.seq, txt = it.text;
+    translate(txt).then(function (k) {
+      if (my !== it.seq) return;
+      it.ko.textContent = k; stick();
+    }).catch(function () {
+      if (my !== it.seq) return;
+      it.sent = '';
+      if (!it.ko.textContent) it.ko.textContent = '…';
+    });
+  }
+  function schedule(it) {
+    if (it.timer) return;
+    var wait = Math.max(0, 600 - (Date.now() - it.last));
+    it.timer = setTimeout(function () { it.timer = null; fire(it); }, wait);
+  }
+
+  // 음성 인식 (끊기면 바로 다시 시작)
+  var rec = null, running = false, session = 0, startedAt = 0, quickEnds = 0;
+
+  function startRec() {
+    if (!running) return;
+    session++;
+    var my = session;
+    rec = new Rec();
+    rec.lang = 'ja-JP';
+    rec.continuous = true;
+    rec.interimResults = true;
+    startedAt = Date.now();
+
+    rec.onstart = function () { setStatus('듣는 중…'); };
+    rec.onresult = function (e) {
+      for (var i = e.resultIndex; i < e.results.length; i++) {
+        var res = e.results[i];
+        var text = (res[0].transcript || '').trim();
+        if (!text) continue;
+        var key = my + '-' + i;
+        var it = items[key] || (items[key] = makeItem());
+        it.text = text; it.ja.textContent = text;
+        if (res.isFinal) {
+          if (it.timer) { clearTimeout(it.timer); it.timer = null; }
+          it.el.classList.remove('live');
+          fire(it);
+        } else {
+          schedule(it);
+        }
+      }
+      stick();
+    };
+    rec.onerror = function (e) {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+        running = false; setBtn(); releaseWake();
+        setStatus('마이크/음성 인식 권한이 꺼져 있습니다. 설정 → 일반 → 키보드 → 받아쓰기, 설정 → Safari → 마이크를 확인하세요.');
+      } else if (e.error === 'network') {
+        setStatus('음성 인식 서버에 연결할 수 없습니다. 인터넷을 확인하세요.');
+      }
+    };
+    rec.onend = function () {
+      // 진행 중이던 문장은 확정 처리
+      Object.keys(items).forEach(function (k) {
+        if (k.indexOf(my + '-') === 0) {
+          var it = items[k];
+          if (it.timer) { clearTimeout(it.timer); it.timer = null; }
+          it.el.classList.remove('live'); fire(it);
+        }
+      });
+      if (!running) { setStatus('멈춤'); return; }
+      var lived = Date.now() - startedAt;
+      quickEnds = lived < 1500 ? quickEnds + 1 : 0;
+      var delay = quickEnds > 3 ? 1500 : 120;
+      setTimeout(startRec, delay);
+    };
+    try { rec.start(); } catch (_) { setTimeout(startRec, 500); }
+  }
+
+  // 화면 꺼짐 방지
+  var wake = null;
+  function requestWake() {
+    try { if (navigator.wakeLock) navigator.wakeLock.request('screen').then(function (w) { wake = w; }).catch(function () {}); } catch (_) {}
+  }
+  function releaseWake() { try { if (wake) wake.release(); } catch (_) {} wake = null; }
+  document.addEventListener('visibilitychange', function () { if (running && document.visibilityState === 'visible') requestWake(); });
+
+  function setBtn() {
+    btn.textContent = running ? '■ 멈추기' : '▶ 듣기 시작';
+    btn.classList.toggle('on', running);
+  }
+  btn.onclick = function () {
+    if (running) { running = false; setBtn(); releaseWake(); try { rec.stop(); } catch (_) {} return; }
+    running = true; quickEnds = 0; setBtn(); requestWake(); startRec();
+  };
+  setStatus('준비됨');
+})();
+</script>
+</body>
+</html>
